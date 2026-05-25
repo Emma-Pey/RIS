@@ -1,24 +1,23 @@
 """
-theta -> H (canal effectif global)-> cost (minimiser) -> gradient -> d -> mu -> nouveau theta
-RIS (Reconfigurable Intelligent Surface) — Optimisation phases + beamforming
-D'apres : Pitz et al., "A gradient-based algorithm for joint beamforming
-and reflection design in RIS-assisted mobile communications"
+Dans un premier temps j'ai essaye de coder le programme en me basant sur l'article scientifique 
+et les differentes ressources presentes sur le web, puis avec l'aide de l'intelligence artificielle
+j'ai perfectionné le code, corrigé les erreurs et fais en sorte d'avoir une version plus propre et plus rapide.
 
-Systeme uplink MU-MISO :
-  BS : L antennes | RIS : N elements passifs | M utilisateurs mono-antenne
+Dans ce projet, j'etudie un systeme RIS pour voir si on peut ameliorer
+la transmission entre les utilisateurs et la station de base.
 
-Approche proposee (Section 4) :
-  - Cout J(theta) = sum_m log2(1 - Pm*||h_m||^2 / tr(R))  [eq. 35]
-  - Gradient analytique exact                              [eq. 41]
-  - Pas de descente via recherche de ligne Armijo          [Algorithm 2]
-  - Mise a jour BFGS amortie pour accelerer la convergence [Algorithm 3]
-  - Beamforming MVDR optimal en post-traitement            [eq. 15]
+L'idee du programme est de regler les phases de la surface RIS pour que
+le canal global soit meilleur. Ensuite je calcule le cout, le gradient,
+la direction de descente et je mets a jour les phases jusqu'a obtenir
+un meilleur debit.
 
-Canaux : steering vectors geometriques (positions Example 1 du papier)
-         + path_loss normalises (sigma2=1, SNR_dB=20)
+Je me suis inspire d'un article scientifique sur l'optimisation conjointe
+du beamforming et des coefficients de reflexion dans les communications
+assistees par RIS.
 """
 
 import os
+import time
 from pathlib import Path
 
 os.environ.setdefault("MPLCONFIGDIR", str(Path(__file__).resolve().parent / ".mplconfig"))
@@ -27,112 +26,120 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 # ==============================================================================
-#  PARAMETRES
+#  PARAMETRES DE MON PROJET
 # ==============================================================================
-SEED     = 42
-L        = 16      # antennes BS  [papier Section 5]
-N_SIDE   = 10       # cote grille RIS : N = N_SIDE^2  (mettre 20 pour l'article complet)
+SEED     = 42      # pour la reproductibilite des resultats
+L        = 16      # nombre d'antennes a la station de base
+N_SIDE   = 20      # taille d'un cote de la grille RIS, donc N = N_SIDE^2
 N        = N_SIDE ** 2
-M        = 1       # utilisateurs [papier Example 1]
-SNR_dB   = 20      # SNR de reference
-K_rice   = 10    # K -> inf : LoS pur [papier Section 5.1]
-KMAX     = 1000    # iterations max [papier Section 5]
-EPS      = 1e-3    # tolerance [papier Section 5]
+M        =  3      # nombre d'utilisateurs pris dans la simulation
+SNR_dB   = 20      # niveau de SNR choisi pour tester le systeme
+K_rice   = 10      # facteur de Rice pour gerer la partie trajet direct
+KMAX     = 1000    # nombre maximum d'iterations
+EPS      = 1e-3    # seuil pour dire que l'algorithme a converge
 USE_BFGS = True
 
-# Path loss normalises (ordre de grandeur coherent avec Fig.3)
-PL_B = 0.20   # users -> RIS atténuation du canal
-PL_C = 0.50   # RIS   -> BS
+# Ici je fixe des pertes de trajet simples pour garder un ordre de grandeur coherent
+PL_B = 0.20   # attenuation entre les utilisateurs et le RIS
+PL_C = 0.50   # attenuation entre le RIS et la station de base
 
-# Armijo [papier Section 5]
-MU0  = 1.0# pas initial
-BETA = 0.5 # facteur de reduction du pas
-NU   = 1e-2 #constante armijo
+# Parametres utilises pour la recherche de pas de type Armijo
+MU0  = 1.0   # pas de depart
+BETA = 0.5   # reduction du pas si la condition n'est pas verifiee
+NU   = 1e-2  # constante de la condition d'Armijo
 # ==============================================================================
 
 np.random.seed(SEED)
-sigma2 = 1.0
+sigma2 = 1.0 
 Pm     = np.full(M, 10 ** (SNR_dB / 10) / M)
 
 # ==============================================================================
-#  GEOMETRIE [papier Section 5 — positions en metres]
+#  GEOMETRIE DU SYSTEME
 # ==============================================================================
 lam   = 0.030   # longueur d'onde 30 mm
-d_ant = lam / 2
+d_ant = lam / 2 #distance entre les elements du RIS et les antennes de la sb
 
-# BS : ULA sur axe x, z=15 m
+# Je place ici les antennes de la station de base sur une ligne
 bs_pos = np.array([[i * d_ant, 0.0, 15.0] for i in range(L)])  # (L,3)
 
-# RIS : grille N_SIDE x N_SIDE, y=60 m, z=15 m
+# Je place le RIS comme une grille carree
 ris_pos = np.array(
     [[ix * d_ant, 60.0, 15.0 + iz * d_ant]
      for iz in range(N_SIDE) for ix in range(N_SIDE)]
 )  # (N,3)
 
-# Utilisateurs [papier Example 1]
+# Positions des utilisateurs dans le scenario de l'ex1 de l'article
 user_pos = np.array([
-    [ 60.0, 0.0,  0.0],
+    [ 30.0, 50.0,  5.0],
     [  0.0, 50.0,  0.0],
     [-20.0, 55.0,  0.0],
 ])  # (M,3)
 
+if N != N_SIDE ** 2:
+    raise ValueError("N doit etre egal a N_SIDE ** 2 pour former la grille RIS.")
+
+if M > len(user_pos):
+    raise ValueError(f"M={M} depasse le nombre de positions utilisateurs disponibles ({len(user_pos)}).")
+
+user_pos = user_pos[:M]
+
 # ==============================================================================
-#  STEERING VECTORS GEOMETRIQUES [eq. 3-4]
+#  VECTEUR DIRECTEUR
 # ==============================================================================
 def steering_vec(rx_pos, src_pos):
-    """Vecteur directeur pour une source vers un reseau.
-    rx_pos  : (K,3) positions des elements du reseau
-    src_pos : (3,)  position de la source
-    Retourne : (K,) complexe, norme sqrt(K) (non normalise)
+    """Cette fonction calcule le vecteur directeur entre une source
+    et un reseau d'antennes ou d'elements.
+
+    rx_pos  : positions des elements du reseau
+    src_pos : position de la source
+    Retourne : un vecteur complexe de taille K
     """
     diff  = src_pos - rx_pos                          # (K,3)
     dist  = np.linalg.norm(diff, axis=1, keepdims=True) + 1e-12
-    u     = diff / dist                               # vecteurs unitaires
+    u     = diff / dist                               # direction normalisee
     phase = (2 * np.pi / lam) * (u * rx_pos).sum(axis=1)
     return np.exp(1j * phase)                         # (K,)
 
 # ==============================================================================
-#  CANAUX RICIAN AVEC STEERING GEOMETRIQUE [eq. 1]
+#  CONSTRUCTION DES CANAUX
 # ==============================================================================
 def rician_geo(rx_pos, tx_pos_list, K, pl_scalar):
-    """Canal Rician (rows=rx, cols=tx) avec steering geometrique.
-    pl_scalar : path loss scalaire normalise (homogene a une puissance)
-    Retourne  : (rows, cols) complexe
+    """Cette fonction construit un canal de type Rician avec une partie
+    deterministe et une partie aleatoire.
+
+    pl_scalar : perte de trajet choisie pour le lien
+    Retourne  : une matrice complexe de taille (rows, cols)
     """
     rows = len(rx_pos)
     cols = len(tx_pos_list)
     H    = np.zeros((rows, cols), dtype=complex)
     for j in range(cols):
-        a_los  = steering_vec(rx_pos, tx_pos_list[j])   #composente directe du canal       # (rows,)
+        a_los  = steering_vec(rx_pos, tx_pos_list[j])   # partie trajet direct du canal
         nlos   = (np.random.randn(rows) + 1j * np.random.randn(rows)) / np.sqrt(2)
         h_col  = (np.sqrt(K / (K + 1)) * a_los
                   + np.sqrt(1.0 / (K + 1)) * nlos)
-        # Normalisation : E[||h||^2] = rows  =>  diviser par sqrt(rows)
+        # Je normalise le canal pour garder une puissance moyenne correcte
         H[:, j] = np.sqrt(pl_scalar) * h_col / np.sqrt(rows)
     return H
 
 # ==============================================================================
-#  CANAUX DU SYSTEME
+#  CANAUX DE MON SYSTEME
 # ==============================================================================
-# Example 1 : lien direct bloque [Section 5.1]
-#A = np.zeros((L, M), dtype=complex)
-A = rician_geo(bs_pos, user_pos, K_rice, PL_B) #direct
-# B : users -> RIS  (N x M)
-B = rician_geo(ris_pos, user_pos, K_rice, PL_B) #RIS-user
-# C : RIS -> BS     (L x N)
-C = rician_geo(bs_pos, ris_pos, K_rice, PL_C)#BS-RIS
+# Dans ce cas je bloque le lien direct entre l'utilisateur et la station de base
+A = np.zeros((L, M), dtype=complex)
 
+# Canal entre les utilisateurs et le RIS
+B = rician_geo(ris_pos, user_pos, K_rice, PL_B)
 
-print("A", np.linalg.norm(A))
-print("B", np.linalg.norm(B))
-print("C", np.linalg.norm(C))
+# Canal entre le RIS et la station de base
+C = rician_geo(bs_pos, ris_pos, K_rice, PL_C)
 
-# ── Canal effectif [eq. 6] ────────────────────────────────────────────────────
+# Le canal global depend du lien direct et du passage par le RIS
 def get_H(theta):
     """H = A + C * diag(exp(j*theta)) * B   shape (L, M)"""
     return A + C @ (np.exp(1j * theta)[:, None] * B)
 
-# ── Fonction cout [eq. 35] ────────────────────────────────────────────────────
+# Cette fonction calcule le cout que l'algorithme cherche a minimiser
 def cost(theta):
     H      = get_H(theta)
     norms2 = np.sum(np.abs(H) ** 2, axis=0)          # (M,)
@@ -143,19 +150,12 @@ def cost(theta):
 def sum_rate(theta):
     return -cost(theta)
 
-# ── Gradient analytique [eq. 41] ─────────────────────────────────────────────
+# Ici je calcule le gradient exact pour savoir dans quel sens modifier les phases
 def gradient(theta):
-    """Gradient exact de J [eq. 41] — sans inversion matricielle.
+    """Je calcule ici le gradient du cout par rapport aux phases theta.
 
-    Derivation depuis J = sum_m log2(1 - Pm*||hm||^2/tr(R)) :
-
-      d(||hm||^2)/dtheta_n = -2 Im[ Tv_n * B[n,m] * conj((C^H hm)_n) ]
-      d(tr(R))/dtheta_n    = -2 Im[ Tv_n * conj((C^H Q)_{n,n}) ]
-
-    avec Q = sum_m Pm * hm * bm^H  [eq. 29], shape (L, N)
-
-    => grad_n = (2/ln2) sum_m Pm/(tr(R)-Pm||hm||^2)
-                * Im[ Tv_n * (B[n,m]*conj(CHhm_n) - ||hm||^2/tr(R)*conj(CHQ_nn)) ]
+    Le but est de savoir comment changer chaque phase du RIS pour faire
+    baisser le cout et donc ameliorer le debit du systeme.
     """
     H      = get_H(theta)                              # (L, M)
     norms2 = np.sum(np.abs(H) ** 2, axis=0)           # ||hm||², shape (M,)
@@ -163,10 +163,10 @@ def gradient(theta):
 
     Tv = np.exp(1j * theta)                            # (N,)
 
-    # Q [eq. 29] : Q[l,n] = sum_m Pm * hm[l] * conj(B[n,m])
+    # Cette matrice intermediaire m'aide a ecrire le gradient plus simplement
     Q = (H * Pm[None, :]) @ B.conj().T                # (L, N)
 
-    # Diagonale de C^H Q : (C^H Q)_{n,n}  shape (N,)
+    # Je recupere seulement la diagonale utile pour la formule
     CHQ_diag = np.diag(C.conj().T @ Q)                # (N,)  — sans Tv
 
     grad = np.zeros(N)
@@ -174,10 +174,10 @@ def gradient(theta):
         hm    = H[:, m]                                # (L,)
         denom = trR - Pm[m] * norms2[m]               # scalaire > 0
 
-        # (C^H hm)_n = sum_l conj(C[l,n]) * hm[l]
+        # Projection du canal sur la matrice C
         CHhm = C.conj().T @ hm                         # (N,)
 
-        # terme interieur: Tv_n * [B[n,m]*conj(CHhm_n) - ||hm||^2/trR*conj(CHQ_nn)]
+        # Cette expression correspond au terme principal du gradient
         inner = Tv * (B[:, m] * np.conj(CHhm)
                       - (norms2[m] / trR) * np.conj(CHQ_diag))
 
@@ -185,7 +185,7 @@ def gradient(theta):
 
     return (2.0 / np.log(2.0)) * grad
 
-# ── Armijo backtracking [Algorithm 2] ────────────────────────────────────────
+# Cette fonction cherche automatiquement un bon pas de mise a jour
 def armijo(theta, direction, grad, J0,
            mu0=MU0, beta=BETA, nu=NU, max_ls=50):
     mu = mu0
@@ -196,20 +196,16 @@ def armijo(theta, direction, grad, J0,
         mu *= beta
     return mu
 
-# ── BFGS amorti [Algorithm 3 du papier] ──────────────────────────────────────
+# Cette partie sert a accelerer la convergence avec une mise a jour de type BFGS
 def bfgs_update(D, mu, d, g_old, g_new):
     """
-    Algorithm 3 :
-      xi  = 1  si  d^T g_new <= 0.8 * d^T g_old
-            0.8*(d^T g_old)/(d^T g_new)  sinon
-      g(k) = xi*(g_new - g_old) - mu*(1-xi)*g_old
-      tau  = mu * g(k)^T * d
-      D(k+1) = [I - tau*mu*d*g^T] D [I - tau*mu*g*d^T] + tau*mu^2 * d*d^T
+    Cette fonction met a jour la matrice D qui sert a trouver
+    une meilleure direction de descente que la descente classique.
     """
     dTg_old = float(d @ g_old)
     dTg_new = float(d @ g_new)
 
-    if dTg_new <= 0.8 * dTg_old:
+    if dTg_new <= 0.8 * dTg_old: # condition pour limiter les effets de la mise a jour BFGS
         xi = 1.0
     else:
         xi = 0.8 * dTg_old / dTg_new if abs(dTg_new) > 1e-12 else 1.0
@@ -222,44 +218,46 @@ def bfgs_update(D, mu, d, g_old, g_new):
 
     I     = np.eye(N)
     tmp   = I - tau * mu * np.outer(d, gk)
-    return tmp @ D @ tmp.T + tau * mu ** 2 * np.outer(d, d)
+    return tmp @ D @ tmp.T + tau * mu ** 2 * np.outer(d, d) # correction de la matrice D
 
-# ── Boucle d'optimisation ─────────────────────────────────────────────────────
+# Boucle principale de mon optimisation
 def optimize():
     theta = np.zeros(N)
     D     = np.eye(N)
 
     SR_hist   = []
     grad_hist = []
+    time_hist = []
 
     SR0  = sum_rate(theta)
     g0   = gradient(theta)
     eps0 = np.linalg.norm(g0)
+    t0   = time.perf_counter()
 
     label = "BFGS amorti" if USE_BFGS else "Steepest Descent"
-    """print(f"\n{'='*60}")
+    print(f"\n{'='*60}")
     print(f"  RIS Optimisation — {label}")
     print(f"  L={L} ant. | N={N} ({N_SIDE}x{N_SIDE}) | M={M} | SNR={SNR_dB} dB")
-    print(f"{'='*60}")"""
+    print(f"{'='*60}")
     print(f"  Debit initial : {SR0:.3f} bps/Hz\n")
 
     converged = False
-    for k in range(0):
+    for k in range(KMAX):
         g     = gradient(theta)
         gnorm = np.linalg.norm(g)
         SR    = sum_rate(theta)
         SR_hist.append(SR)
         grad_hist.append(gnorm)
+        time_hist.append(time.perf_counter() - t0)
 
         if k % 50 == 0 or gnorm / eps0 <= EPS:
-            pass
-            #print(f"  k={k:4d} | ||g||/||g0||={gnorm/eps0:.2e} | SR={SR:.4f} bps/Hz")
+            print(f"  k={k:4d} | ||g||/||g0||={gnorm/eps0:.2e} | SR={SR:.4f} bps/Hz")
 
         if gnorm / eps0 <= EPS:
             converged = True
             break
 
-        # Direction de descente [eq. 21]
+        # Je choisis ici la direction dans laquelle je vais modifier theta
         if USE_BFGS:
             d = -(D @ g)
             if float(g @ d) >= 0.0:
@@ -268,12 +266,12 @@ def optimize():
         else:
             d = -g
 
-        # Pas Armijo
+        # Je cherche ensuite une taille de pas convenable
         J0        = cost(theta)
         mu        = armijo(theta, d, g, J0)
         theta_new = theta + mu * d
 
-        # Mise a jour BFGS
+        # Si BFGS est active, je mets aussi a jour la matrice D
         if USE_BFGS:
             g_new = gradient(theta_new)
             D     = bfgs_update(D, mu, d, g, g_new)
@@ -282,14 +280,15 @@ def optimize():
 
     SR_final = sum_rate(theta)
     status   = "Converge" if converged else "Iterations max atteintes"
-    """print(f"\n  {status}")
+    print(f"\n  {status}")
     print(f"  Debit final : {SR_final:.3f} bps/Hz")
     print(f"  Gain RIS    : +{SR_final - SR0:.3f} bps/Hz")
     print(f"  Iterations  : {k + 1}")
-    print(f"{'='*60}\n")"""
-    return theta, SR_hist, grad_hist, SR0, SR_final
+    print(f"  Duree       : {time_hist[-1]:.3f} s")
+    print(f"{'='*60}\n")
+    return theta, SR_hist, grad_hist, time_hist, SR0, SR_final
 
-# ── SINR MVDR [eq. 17] ───────────────────────────────────────────────────────
+# Cette fonction calcule le SINR final avec un beamforming MVDR
 def sinr_mvdr(theta):
     H  = get_H(theta)
     R  = sigma2 * np.eye(L) + (H * Pm[None, :]) @ H.conj().T
@@ -302,14 +301,14 @@ def sinr_mvdr(theta):
         sinrs.append(10 * np.log10(gamma))
     return sinrs
 
-# ── Execution ─────────────────────────────────────────────────────────────────
-theta_opt, SR_hist, grad_hist, SR0, SR_final = optimize()
+# Ici je lance l'optimisation puis je compare avant et apres
+theta_opt, SR_hist, grad_hist, time_hist, SR0, SR_final = optimize()
 sinr_0   = sinr_mvdr(np.zeros(N))
 sinr_opt = sinr_mvdr(theta_opt)
 
-# ── Figures ───────────────────────────────────────────────────────────────────
+# Enfin je fais plusieurs figures pour visualiser les resultats
 label = "BFGS amorti" if USE_BFGS else "Steepest Descent"
-fig, axes = plt.subplots(2, 2, figsize=(12, 8))
+fig, axes = plt.subplots(2, 3, figsize=(16, 8))
 fig.suptitle(
     f"RIS — {label}  |  L={L}, N={N} ({N_SIDE}²), M={M}, SNR={SNR_dB} dB\n",
     fontsize=11, fontweight='bold'
@@ -324,6 +323,14 @@ ax.set_title('Convergence — debit somme')
 ax.legend(); ax.grid(alpha=0.3)
 
 ax = axes[0, 1]
+ax.plot(time_hist, SR_hist, 'seagreen', lw=2)
+ax.axhline(SR0,      color='gray',   ls='--', label=f'Initial : {SR0:.2f} bps/Hz')
+ax.axhline(SR_final, color='tomato', ls='--', label=f'Final   : {SR_final:.2f} bps/Hz')
+ax.set_xlabel('Duree (s)'); ax.set_ylabel('Debit somme (bps/Hz)')
+ax.set_title('Convergence — debit somme vs duree')
+ax.legend(); ax.grid(alpha=0.3)
+
+ax = axes[0, 2]
 ax.semilogy(grad_hist, 'darkorange', lw=2)
 ax.set_xlabel('Iterations'); ax.set_ylabel('||grad J||')
 ax.set_title('Norme du gradient')
@@ -344,6 +351,12 @@ ax.set_xticks(x)
 ax.set_xticklabels([f'User {m+1}' for m in range(M)])
 ax.set_ylabel('SINR MVDR (dB)'); ax.set_title('SINR avant / apres')
 ax.legend(); ax.grid(alpha=0.3, axis='y')
+
+ax = axes[1, 2]
+ax.plot(time_hist, grad_hist, 'purple', lw=2)
+ax.set_xlabel('Duree (s)'); ax.set_ylabel('||grad J||')
+ax.set_title('Norme du gradient vs duree')
+ax.grid(alpha=0.3)
 
 plt.tight_layout()
 output_dir = Path(__file__).resolve().parent / "outputs"
