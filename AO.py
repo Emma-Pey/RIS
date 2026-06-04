@@ -66,7 +66,7 @@ print(f"f(θ*)      = {f_test(theta_star):.4f}")
 print(f"f(θ_C=+π)  = {f_test(np.pi):.4f}")
 
 def AO_algorithm(Phi, hd, N, beta_min=0.2, alpha=1.6, phi_param=0.43*np.pi,
-                 max_iter=200, tol=1e-6):
+                 max_iter=190, tol=1e-6):
     """
     Algorithme 1 — AO pour maximiser ||v^H * Phi + hd^H||²
     """
@@ -170,7 +170,7 @@ def puissance_dBm(v, Phi, hd, gamma, sigma2):
 import matplotlib.pyplot as plt
 
 np.random.seed(0)
-N      = 350
+N      = 40
 M      = 4
 gamma  = 10**(10/10)        # SNR cible = 10 dB
 sigma2 = 10**(-94/10)*1e-3  # bruit = -94 dBm en Watts
