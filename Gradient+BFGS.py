@@ -60,7 +60,7 @@ lam   = 0.030   # longueur d'onde 30 mm
 d_ant = lam / 2 #distance entre les elements du RIS et les antennes de la sb
 
 # Je place ici les antennes de la station de base sur une ligne
-bs_pos = np.array([[i * d_ant, 0.0, 15.0] for i in range(L)])  # (L,3)
+bs_pos = np.array([[i * d_ant, 0.0, 15.0] for i in range(L)])  
 
 # Je place le RIS comme une grille carree
 ris_pos = np.array(
@@ -94,11 +94,11 @@ def steering_vec(rx_pos, src_pos):
     src_pos : position de la source
     Retourne : un vecteur complexe de taille K
     """
-    diff  = src_pos - rx_pos                          # (K,3)
+    diff  = src_pos - rx_pos                        
     dist  = np.linalg.norm(diff, axis=1, keepdims=True) + 1e-12
-    u     = diff / dist                               # direction normalisee
+    u     = diff / dist  # direction normalisee
     phase = (2 * np.pi / lam) * (u * rx_pos).sum(axis=1)
-    return np.exp(1j * phase)                         # (K,)
+    return np.exp(1j * phase)                        
 
 # ==============================================================================
 #  CONSTRUCTION DES CANAUX
@@ -142,7 +142,7 @@ def get_H(theta):
 # Cette fonction calcule le cout que l'algorithme cherche a minimiser
 def cost(theta):
     H      = get_H(theta)
-    norms2 = np.sum(np.abs(H) ** 2, axis=0)          # (M,)
+    norms2 = np.sum(np.abs(H) ** 2, axis=0)         
     trR    = float(Pm @ norms2) + L * sigma2
     ratios = np.clip(Pm * norms2 / trR, 0.0, 1 - 1e-12)
     return float(np.sum(np.log2(1.0 - ratios)))
@@ -157,25 +157,25 @@ def gradient(theta):
     Le but est de savoir comment changer chaque phase du RIS pour faire
     baisser le cout et donc ameliorer le debit du systeme.
     """
-    H      = get_H(theta)                              # (L, M)
-    norms2 = np.sum(np.abs(H) ** 2, axis=0)           # ||hm||², shape (M,)
-    trR    = float(Pm @ norms2) + L * sigma2           # scalaire
+    H      = get_H(theta)                            
+    norms2 = np.sum(np.abs(H) ** 2, axis=0)           
+    trR    = float(Pm @ norms2) + L * sigma2           
 
-    Tv = np.exp(1j * theta)                            # (N,)
+    Tv = np.exp(1j * theta)                           
 
     # Cette matrice intermediaire m'aide a ecrire le gradient plus simplement
-    Q = (H * Pm[None, :]) @ B.conj().T                # (L, N)
+    Q = (H * Pm[None, :]) @ B.conj().T               
 
     # Je recupere seulement la diagonale utile pour la formule
-    CHQ_diag = np.diag(C.conj().T @ Q)                # (N,)  — sans Tv
+    CHQ_diag = np.diag(C.conj().T @ Q)               
 
     grad = np.zeros(N)
     for m in range(M):
-        hm    = H[:, m]                                # (L,)
-        denom = trR - Pm[m] * norms2[m]               # scalaire > 0
+        hm    = H[:, m]                              
+        denom = trR - Pm[m] * norms2[m]               
 
         # Projection du canal sur la matrice C
-        CHhm = C.conj().T @ hm                         # (N,)
+        CHhm = C.conj().T @ hm                       
 
         # Cette expression correspond au terme principal du gradient
         inner = Tv * (B[:, m] * np.conj(CHhm)
