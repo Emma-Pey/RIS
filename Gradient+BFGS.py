@@ -25,9 +25,8 @@ os.environ.setdefault("MPLCONFIGDIR", str(Path(__file__).resolve().parent / ".mp
 import numpy as np
 import matplotlib.pyplot as plt
 
-# ==============================================================================
-#  PARAMETRES DE MON PROJET
-# ==============================================================================
+#paramètres
+
 SEED     = 42      # pour la reproductibilite des resultats
 L        = 16      # nombre d'antennes a la station de base
 N_SIDE   = 20      # taille d'un cote de la grille RIS, donc N = N_SIDE^2
@@ -47,15 +46,12 @@ PL_C = 0.50   # attenuation entre le RIS et la station de base
 MU0  = 1.0   # pas de depart
 BETA = 0.5   # reduction du pas si la condition n'est pas verifiee
 NU   = 1e-2  # constante de la condition d'Armijo
-# ==============================================================================
+
 
 np.random.seed(SEED)
 sigma2 = 1.0 
 Pm     = np.full(M, 10 ** (SNR_dB / 10) / M)
 
-# ==============================================================================
-#  GEOMETRIE DU SYSTEME
-# ==============================================================================
 lam   = 0.030   # longueur d'onde 30 mm
 d_ant = lam / 2 #distance entre les elements du RIS et les antennes de la sb
 
@@ -83,9 +79,8 @@ if M > len(user_pos):
 
 user_pos = user_pos[:M]
 
-# ==============================================================================
-#  VECTEUR DIRECTEUR
-# ==============================================================================
+# vecteur directeur
+
 def steering_vec(rx_pos, src_pos):
     """Cette fonction calcule le vecteur directeur entre une source
     et un reseau d'antennes ou d'elements.
@@ -100,9 +95,9 @@ def steering_vec(rx_pos, src_pos):
     phase = (2 * np.pi / lam) * (u * rx_pos).sum(axis=1)
     return np.exp(1j * phase)                        
 
-# ==============================================================================
+
 #  CONSTRUCTION DES CANAUX
-# ==============================================================================
+
 def rician_geo(rx_pos, tx_pos_list, K, pl_scalar):
     """Cette fonction construit un canal de type Rician avec une partie
     deterministe et une partie aleatoire.
@@ -122,9 +117,7 @@ def rician_geo(rx_pos, tx_pos_list, K, pl_scalar):
         H[:, j] = np.sqrt(pl_scalar) * h_col / np.sqrt(rows)
     return H
 
-# ==============================================================================
-#  CANAUX DE MON SYSTEME
-# ==============================================================================
+#canal du système
 # Dans ce cas je bloque le lien direct entre l'utilisateur et la station de base
 A = np.zeros((L, M), dtype=complex)
 
